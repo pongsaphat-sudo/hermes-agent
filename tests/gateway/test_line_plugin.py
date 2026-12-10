@@ -566,6 +566,39 @@ class TestMediaPublicUrlGuard:
 
 
 
+    def test_large_image_has_separate_bounded_preview(self, monkeypatch, tmp_path):
+        import random
+        from pathlib import Path
+        from urllib.parse import urlsplit
+
+        from PIL import Image
+
+        ad = self._adapter(monkeypatch, public_url="https://example.test")
+        ad._client = MagicMock()
+        ad._send_messages = AsyncMock(return_value=_line.SendResult(success=True))
+        image = tmp_path / "original.png"
+        pixels = random.Random(0).randbytes(1024 * 1024 * 3)
+        Image.frombytes("RGB", (1024, 1024), pixels).save(image)
+        assert image.stat().st_size > 1_000_000
+        try:
+            assert asyncio.run(ad.send_image_file("Uchat", str(image))).success
+            message = ad._send_messages.await_args.args[1][0]
+            original_url = urlsplit(message["originalContentUrl"])
+            preview_url = urlsplit(message["previewImageUrl"])
+            assert original_url.netloc == preview_url.netloc == "example.test"
+            assert original_url.path != preview_url.path
+            original = ad._media_tokens[original_url.path.split("/")[3]][0]
+            preview = ad._media_tokens[preview_url.path.split("/")[3]][0]
+            assert Path(original) == image.resolve()
+            assert Path(preview).stat().st_size <= 1_000_000
+            with Image.open(preview) as thumbnail:
+                assert thumbnail.format == "JPEG"
+                assert max(thumbnail.size) <= 720
+            assert preview in ad._media_temp_paths
+        finally:
+            for preview in ad._media_temp_paths:
+                Path(preview).unlink(missing_ok=True)
+
     def test_send_image_blocked_without_public_url(self, monkeypatch, tmp_path):
         ad = self._adapter(monkeypatch)
         ad._client = MagicMock()

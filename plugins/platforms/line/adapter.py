@@ -20,6 +20,7 @@ import contextlib
 import enum
 import hashlib
 import hmac
+import io
 import json
 import logging
 import mimetypes
@@ -78,6 +79,7 @@ DEFAULT_INTERRUPTED_TEXT_KEY = "platform.line.pending.interrupted"
 DEFAULT_EXPIRED_TEXT_KEY = "platform.line.pending.expired"
 MEDIA_TOKEN_TTL_SECONDS = 1800  # 30 minutes; LINE caches the URL aggressively
 LINE_IMAGE_MAX_BYTES = 10 * 1024 * 1024  # 10 MB per LINE docs
+LINE_IMAGE_PREVIEW_MAX_BYTES = 1_000_000
 LINE_AV_MAX_BYTES = 200 * 1024 * 1024  # 200 MB for voice/video
 # LINE message type → normalized MessageType. LINE audio is recorded voice clips →
 # VOICE (STT path), like Telegram/WhatsApp. Unknown types fall back to TEXT.
@@ -828,7 +830,14 @@ class LineAdapter(BasePlatformAdapter):
         url = self._serve_file(path)
         if not url.lower().startswith("https://"):
             return SendResult(success=False, error=f"LINE image URL must be HTTPS: {url}")
-        msgs: list[dict[str, Any]] = [{"type": "image", "originalContentUrl": url, "previewImageUrl": url}]
+        preview_url = url
+        if path.stat().st_size > LINE_IMAGE_PREVIEW_MAX_BYTES:
+            try:
+                preview_path = await asyncio.to_thread(_create_image_preview, path)
+            except (ImportError, OSError, ValueError):
+                return SendResult(success=False, error="Could not prepare a LINE image preview under 1 MB")
+            preview_url = self._media_url(self._register_media(preview_path, cleanup=True), "preview.jpg")
+        msgs: list[dict[str, Any]] = [{"type": "image", "originalContentUrl": url, "previewImageUrl": preview_url}]
         return await self._send_messages(chat_id, msgs + ([_text_message(caption)] if caption else []))
 
     async def send_voice(
@@ -894,6 +903,26 @@ class LineAdapter(BasePlatformAdapter):
                     logger.log(logging.WARNING if i > 0 else logging.ERROR, "LINE: push %s failed: %s", "for follow-up batch" if i > 0 else "send", shown)
                 return SendResult(success=False, error=shown)
         return SendResult(success=True, message_id=None)
+
+
+def _create_image_preview(path: Path) -> str:
+    from PIL import Image, ImageOps
+
+    with Image.open(path) as source:
+        image = ImageOps.exif_transpose(source)
+        image.thumbnail((720, 720))
+        buffer = io.BytesIO()
+        image.convert("RGB").save(buffer, "JPEG", quality=82, optimize=True)
+    if buffer.tell() > LINE_IMAGE_PREVIEW_MAX_BYTES:
+        raise ValueError("LINE preview exceeds 1 MB")
+
+    with tempfile.NamedTemporaryFile(prefix="hermes-line-preview-", suffix=".jpg", delete=False) as preview:
+        try:
+            preview.write(buffer.getbuffer())
+        except OSError:
+            _unlink_quietly(preview.name)
+            raise
+        return preview.name
 
 
 def _unlink_quietly(path: str) -> None:
